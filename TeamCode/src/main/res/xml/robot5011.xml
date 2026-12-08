@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!-- The robot's configuration, recovered 2026-12-01 from the Control Hub's log. It ships inside the app, so it is always in the Driver Station's list. -->
+<Robot type="FirstInspires-FTC">
+    <LynxUsbDevice name="Control Hub Portal" serialNumber="(embedded)" parentModuleAddress="173">
+        <LynxModule name="Control Hub" port="173">
+            <goBILDA5202SeriesMotor name="front_right" port="0" />
+            <goBILDA5202SeriesMotor name="front_left" port="1" />
+            <goBILDA5202SeriesMotor name="back_right" port="2" />
+            <goBILDA5202SeriesMotor name="back_left" port="3" />
+            <Servo name="flower_ramp" port="0" />
+            <Servo name="indexer" port="1" />
+            <AnalogInput name="floodgate" port="0" />
+            <goBILDAPinpoint name="odom" port="0" bus="0" />
+        </LynxModule>
+        <LynxModule name="Expansion Hub 2" port="2">
+            <goBILDA5202SeriesMotor name="intake" port="0" />
+            <goBILDA5202SeriesMotor name="transfer" port="1" />
+            <goBILDA5202SeriesMotor name="flywheel" port="2" />
+            <goBILDA5202SeriesMotor name="turret" port="3" />
+            <Servo name="hood" port="0" />
+        </LynxModule>
+    </LynxUsbDevice>
+    <EthernetDevice name="limelight" serialNumber="EthernetOverUsb:eth0:172.29.0.25" port="0" ipAddress="172.29.0.1" />
+</Robot>
