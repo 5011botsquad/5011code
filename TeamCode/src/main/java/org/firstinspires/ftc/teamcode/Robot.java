@@ -9,6 +9,7 @@ import com.qualcomm.robotcore.hardware.AnalogInput;
 import com.qualcomm.robotcore.hardware.DcMotor;
 import com.qualcomm.robotcore.hardware.DcMotorEx;
 import com.qualcomm.robotcore.hardware.DcMotorSimple;
+import com.qualcomm.robotcore.hardware.DistanceSensor;
 import com.qualcomm.robotcore.hardware.Gamepad;
 import com.qualcomm.robotcore.hardware.HardwareMap;
 import com.qualcomm.robotcore.hardware.PwmControl;
@@ -49,6 +50,8 @@ public class Robot {
     public final Hood hood;
     /** Runs the whole shot: intake, transfer, indexer, flywheel and hood together. */
     public final Shooter shooter;
+    /** Colour sensor at the top of the riser: sees ball 1, or a ball stuck above it after a shot. */
+    public final RiserSensor riserSensor;
     /** Limelight: finds our HIVE and aims at it (see HiveTracker and ShotModel). */
     public final Vision vision;
     public final AutoAim autoAim;
@@ -87,7 +90,8 @@ public class Robot {
         turret = new Turret(hardwareMap);
         flywheel = new Flywheel(hardwareMap);
         hood = new Hood(hardwareMap);
-        shooter = new Shooter(intake, transfer, indexer, flywheel, hood);
+        riserSensor = new RiserSensor(hardwareMap);
+        shooter = new Shooter(intake, transfer, indexer, flywheel, hood, riserSensor);
         vision = new Vision(hardwareMap);
         autoAim = new AutoAim(odometry, turret, vision);
     }
@@ -139,6 +143,7 @@ public class Robot {
         autoAim.addTelemetry(telemetry);
         headingHold.addTelemetry(telemetry);
         shooter.addTelemetry(telemetry);
+        riserSensor.addTelemetry(telemetry);
         drivetrain.addTelemetry(telemetry);
         intake.addTelemetry(telemetry);
         transfer.addTelemetry(telemetry);
@@ -1104,6 +1109,12 @@ public class Robot {
         /** Recovery timer: a drop of more than DIP_RPM is a ball; recovered once back within AT_SPEED_RPM. */
         public static final double DIP_RPM = 100.0;
         /**
+         * Boost (on while the shooter is feeding): full power whenever the wheel is more than BOOST_RPM slow, instead of
+         * FF + KP * error (only +0.15 power at 50 rpm slow). Sim 2026-12-13, 4 balls back to back at 3500 rpm: the last
+         * ball 0.3-1.3 % slow with boost vs 1.6-2.7 % without - better than doubling the flywheel, with no extra spin-up.
+         */
+        public static final double BOOST_RPM = 15.0;
+        /**
          * I on the rpm error: slowly takes away the steady error the feed-forward and P leave (2026-12-01: 3000 rpm at a
          * 2950 target). Only within I_RANGE_RPM, so spinning up and ball hits do not wind it up.
          */
@@ -1117,6 +1128,7 @@ public class Robot {
         private double targetRpm = 0.0;
         private double rpm = 0.0;
         private double lastPower = 0.0;
+        private boolean boost = false;
         private final SavedNumbers saved = new SavedNumbers("flywheel_ff.txt");
         private double ffKs, ffKv;
         private double trim = 0.0;             // power added by the I term
@@ -1201,13 +1213,14 @@ public class Robot {
                 faultTimer.reset();
             } else {
                 double fb = encoderFault ? 0.0 : KP * (targetRpm - rpm);   // encoder fault: feed-forward only
-                if (!encoderFault && Math.abs(targetRpm - rpm) < I_RANGE_RPM) {
+                boolean boosting = boost && !encoderFault && targetRpm - rpm > BOOST_RPM && rpm > RISE_LIMIT_BELOW * targetRpm;
+                if (!encoderFault && !boosting && Math.abs(targetRpm - rpm) < I_RANGE_RPM) {
                     trim = Range.clip(trim + KI * (targetRpm - rpm) * dt, -I_MAX_POWER, I_MAX_POWER);
                 }
                 double feedForward = trim + (ffKs + ffKv * targetRpm) * NOMINAL_VOLTS / volts;
                 // never drive the wheel backwards to slow it: just let it coast down. The rise limit only protects the
                 // drive while spinning up from slow; a ball hit at speed gets full power straight away.
-                lastPower = Range.clip(feedForward + fb, 0.0, 1.0);
+                lastPower = boosting ? 1.0 : Range.clip(feedForward + fb, 0.0, 1.0);
                 if (rpm < RISE_LIMIT_BELOW * targetRpm) {
                     lastPower = Math.min(lastPower, previous + MAX_POWER_RISE_PER_S * dt);
                 }
@@ -1251,6 +1264,16 @@ public class Robot {
             return rpm;
         }
 
+        /** Full power whenever more than BOOST_RPM slow (the shooter turns this on while feeding). */
+        public void setBoost(boolean on) {
+            boost = on;
+        }
+
+        /** True from a ball's dip until the wheel is back within AT_SPEED_RPM (a ball fed now would not be counted). */
+        public boolean isInDip() {
+            return inDip;
+        }
+
         /** True when the wheel is on and close enough to its target speed to shoot. */
         /** On and within this many rpm of the target (atSpeed() uses AT_SPEED_RPM). */
         public boolean within(double rpmWindow) {
@@ -1277,6 +1300,68 @@ public class Robot {
                     targetRpm <= 0 ? "off" : atSpeed() ? "READY" : "spinning up", targetRpm, rpm, lastPower, trim);
             telemetry.addData("last ball", Double.isNaN(lastRecoveryS) ? "-"
                     : String.format(java.util.Locale.US, "dropped %.0f rpm, back to speed in %.0f ms", lastDipRpm, lastRecoveryS * 1000.0));
+        }
+    }
+
+    // ====================================================================================================
+
+    /**
+     * REV Color Sensor V3 behind the riser's back wall at ball 1's height (where it was in the CAD before), looking
+     * through a window in the wall. Configuration name "riser_sensor" (add it as "REV Color Sensor V3" on an I2C port).
+     *
+     * It only uses the distance reading:
+     *   under BALL1_MM ........ ball 1 is in its spot (queued under the paddle)
+     *   up to STUCK_MM ........ a ball is in the riser but HIGHER than ball 1: the stalled-at-the-top case
+     *   further / nothing ..... the riser is empty
+     * The numbers are first guesses from the CAD (ball 1 about 4 mm from the sensor face, a ball stuck at the top of R2's
+     * grip about 25 mm): check them on the telemetry line "riser" and change them here.
+     *
+     * Optional: if "riser_sensor" is not in the configuration, isPresent() is false and the shooter goes by the
+     * flywheel's rpm dips only. It is read only while a shot is going (each I2C read costs a few ms of loop time).
+     */
+    public static class RiserSensor {
+
+        public static final String SENSOR_NAME = "riser_sensor";
+        public static final double BALL1_MM = 14.0, STUCK_MM = 45.0;
+
+        private final DistanceSensor sensor;
+        private double mm = Double.NaN;
+
+        public RiserSensor(HardwareMap hardwareMap) {
+            sensor = hardwareMap.tryGet(DistanceSensor.class, SENSOR_NAME);
+        }
+
+        public boolean isPresent() {
+            return sensor != null;
+        }
+
+        /** Read the sensor (call once per loop while it is needed). */
+        public void read() {
+            if (sensor != null) {
+                mm = sensor.getDistance(DistanceUnit.MM);
+            }
+        }
+
+        /** Any ball in the top of the riser (ball 1's spot or stuck above it), from the last read(). */
+        public boolean ballInRiser() {
+            return sensor != null && !Double.isNaN(mm) && mm < STUCK_MM;
+        }
+
+        /** A ball in the riser that is NOT sitting in ball 1's spot: higher up, stuck at the top of R2's grip. */
+        public boolean ballAboveBall1() {
+            return ballInRiser() && mm >= BALL1_MM;
+        }
+
+        public double getMm() {
+            return mm;
+        }
+
+        public void addTelemetry(Telemetry telemetry) {
+            if (sensor == null) {
+                telemetry.addData("riser", "no sensor (name it \"%s\")", SENSOR_NAME);
+                return;
+            }
+            telemetry.addData("riser", "%.0f mm  %s", mm, !ballInRiser() ? "empty" : ballAboveBall1() ? "ball HIGH (stuck?)" : "ball 1 in place");
         }
     }
 
@@ -1333,8 +1418,26 @@ public class Robot {
         // tested on the robot: 0.05 s on = 1 ball, 0.12 s gap (2026-12-05)
         public static final double BURST_MIN_S = 0.02, BURST_MAX_S = 0.20, BURST_STEP_S = 0.01, BURST_DEFAULT_S = 0.05;
         public static final double GAP_MIN_S = 0.05, GAP_MAX_S = 0.30, GAP_STEP_S = 0.005, GAP_DEFAULT_S = 0.12;
-        /** A shot from RB in BIOBUZZ TeleOp (not the on / off kind) is this many bursts, then the indexer closes. */
+        /** A shot from RB in BIOBUZZ TeleOp (not the on / off kind) is this many BALLS (counted by the flywheel's rpm dips), then the indexer closes. */
         public static final int BURSTS_PER_SHOT = 4;
+        /**
+         * Stuck-ball rescue (2026-12-07: the last ball sat at the top of R2's grip and bobbed). A 0.05 s burst can only
+         * throw a ball that starts at least ~10 mm below the top of R2's grip window (it needs ~0.87 m/s to coast 38 mm to
+         * the flywheel); the last ball has nothing behind it and stops near the top. So: if no ball reaches the flywheel
+         * within BALL_WAIT_S after a burst, the transfer backs off RESCUE_BACK_S (the ball drops to the bottom of the grip,
+         * a run-up) and then pushes RESCUE_PUSH_S at full power (~1.6 m/s at release). After MAX_EMPTY_TRIES tries in a
+         * row with no ball the lane is taken as empty (with the riser sensor: only if it also sees no ball).
+         */
+        public static final double BALL_WAIT_S = 0.25, RESCUE_BACK_S = 0.08, RESCUE_BACK_POWER = 0.6, RESCUE_PUSH_S = 0.15;
+        public static final int MAX_EMPTY_TRIES = 2;
+        /**
+         * Volley (2026-12-13, Uhand): all 4 balls in one go. The transfer runs at the feed power (Y steps it; starts at
+         * VOLLEY_POWER) for FEED_TIME with the intake on - ball 4 waits under the intake roller and needs it - and the
+         * flywheel boosts. 70 % spaces the balls ~36 ms apart instead of ~25 ms, so the wheel wins most of each ball's dip
+         * back before the next one. false = the old one-ball bursts.
+         */
+        public static final boolean VOLLEY = true;
+        public static final double VOLLEY_POWER = 0.70;
         /** Auto shoot: not ready for this long (tags gone) before the indexer closes; shorter gaps only pause the transfer. */
         public static final double AUTO_CLOSE_S = 2.0;
         /** After feeding (or a cancel), the transfer backs off this long before the paddle closes. */
@@ -1392,17 +1495,23 @@ public class Robot {
         private int shotsFired = 0;
         private final SavedNumbers savedFeed = new SavedNumbers("feed_speed.txt");
         // 2026-12-04: back to 100% by default (new setting name, so the old 30% is not picked up): feed-at-speed spaces the shots now
-        private double feedPower = Range.clip(savedFeed.get("power_v2", 1.0), 0.2, 1.0);
+        private double feedPower = Range.clip(savedFeed.get("power_v3", VOLLEY ? VOLLEY_POWER : 1.0), 0.2, 1.0);
         // new setting names, so older saved values are not picked up
         private double burstTime = Range.clip(savedFeed.get("burst_v3", BURST_DEFAULT_S), BURST_MIN_S, BURST_MAX_S);
         private double gapTime = Range.clip(savedFeed.get("gap_v2", GAP_DEFAULT_S), GAP_MIN_S, GAP_MAX_S);
         private final ElapsedTime burstClock = new ElapsedTime();
         private boolean burstOn = false, firstBurst = true;
         private int burstsDone = 0;
+        /** Feed steps: WAIT (for the gap / wheel / aim), BURST, WATCH (for the ball's rpm dip), BACK + PUSH (rescue). */
+        private enum Feed { WAIT, BURST, WATCH, BACK, PUSH }
+        private Feed feed = Feed.WAIT;
+        private int feedBallStart = 0, dipsAtBurst = 0, emptyTries = 0, rescues = 0;
+        private final RiserSensor riser;
         private String feedWait = "";
         private String note = "";
 
-        public Shooter(Intake intake, Transfer transfer, Indexer indexer, Flywheel flywheel, Hood hood) {
+        public Shooter(Intake intake, Transfer transfer, Indexer indexer, Flywheel flywheel, Hood hood, RiserSensor riser) {
+            this.riser = riser;
             this.intake = intake;
             this.transfer = transfer;
             this.indexer = indexer;
@@ -1486,7 +1595,7 @@ public class Robot {
         public void cycleFeedPower() {
             double next = Math.round((feedPower - FEED_STEP) * 20.0) / 20.0;
             feedPower = next < FEED_MIN - 1e-9 ? 1.0 : next;
-            savedFeed.put("power_v2", feedPower);
+            savedFeed.put("power_v3", feedPower);
             savedFeed.save();
         }
 
@@ -1541,6 +1650,11 @@ public class Robot {
 
         public int getShotsFired() {
             return shotsFired;
+        }
+
+        /** Balls that reached the flywheel since this shot's feed began (its rpm dips). */
+        public int ballsThisShot() {
+            return flywheel.getBallCount() - feedBallStart;
         }
 
         public void setFlywheelOn(boolean on) {
@@ -1623,6 +1737,7 @@ public class Robot {
             double useHood = active ? shotHood : hoodDeg;
             // the target is set BEFORE checking atSpeed(), so it never compares against an old target
             flywheel.setRpm(flywheelOn || autoSpin || active ? useRpm : 0.0);
+            flywheel.setBoost(state == State.FEED);
 
             if (!gated || aimReady) {
                 lostTimer.reset();
@@ -1634,6 +1749,10 @@ public class Robot {
                 state = State.CLEAR;         // transfer backs off, then the indexer closes; still loaded
                 timer.reset();
                 note = "aim lost: stopped feeding";
+            }
+
+            if (state == State.FEED || state == State.CLEAR) {
+                riser.read();                // I2C: only while shooting
             }
 
             // ---- sequence ----
@@ -1673,12 +1792,23 @@ public class Robot {
                         burstOn = false;
                         firstBurst = true;
                         burstsDone = 0;
+                        feed = Feed.WAIT;
+                        feedBallStart = flywheel.getBallCount();
+                        dipsAtBurst = feedBallStart;
+                        emptyTries = 0;
                         feedStartRpm = flywheel.getRpm();
                         comp.reset();
                     }
                     break;
                 case FEED:
-                    if (!(continuous && gated) && !holdOpen && !burstOn && (burstsDone >= BURSTS_PER_SHOT || timer.seconds() > 8.0)) {   // on / off and auto: until switched off / aim lost
+                    // done: 4 balls seen at the flywheel, or the lane is empty (MAX_EMPTY_TRIES pushes with no ball, and the
+                    // riser sensor - if there is one - sees nothing either). Never while the transfer is pushing.
+                    boolean pushing = feed == Feed.BURST || feed == Feed.BACK || feed == Feed.PUSH;
+                    boolean flywheelCounts = flywheel.isPresent() && !flywheel.hasEncoderFault();
+                    boolean allShot = flywheelCounts ? ballsThisShot() >= BURSTS_PER_SHOT : burstsDone >= BURSTS_PER_SHOT;
+                    boolean empty = emptyTries >= MAX_EMPTY_TRIES && !riser.ballInRiser();
+                    boolean volleyDone = VOLLEY && timer.seconds() > FEED_TIME;   // back-to-back dips are too small to count
+                    if (!(continuous && gated) && !holdOpen && !pushing && (volleyDone || (!VOLLEY && (allShot || empty)) || timer.seconds() > 8.0)) {   // on / off and auto: until switched off / aim lost
                         state = State.CLEAR;
                         timer.reset();
                         shotsFired++;
@@ -1732,25 +1862,73 @@ public class Robot {
                 transfer.stop();
                 intake.setPower(holdOpen && out < 0.05 ? 1.0 : manual);   // manual shooting on: intake runs by itself
             } else if (state == State.FEED) {
-                // bursts: run for burstTime, rest gapTime; a new burst only when the wheel is at speed (and, in
-                // auto, the aim is ready). A burst that has started always runs to the end.
+                // bursts: run for burstTime, then watch for the ball's rpm dip; the next burst after gapTime, only when the
+                // wheel is at speed (and, in auto, the aim is ready). No dip = the ball stalled: back off, then push (rescue).
                 boolean wheelOk = !flywheel.isPresent() || flywheel.hasEncoderFault() || flywheel.getTargetRpm() <= 0.0
                         || flywheel.getTargetRpm() - flywheel.getRpm() < FEED_PAUSE_RPM;
                 boolean aimOk = !gated || aimReady;
-                if (burstOn) {
-                    if (burstClock.seconds() >= burstTime) {
-                        burstOn = false;
-                        burstsDone++;
-                        burstClock.reset();
-                    }
-                } else if ((firstBurst || burstClock.seconds() >= gapTime) && wheelOk && aimOk) {
-                    burstOn = true;
-                    firstBurst = false;
-                    burstClock.reset();
+                boolean dipSeen = flywheel.getBallCount() > dipsAtBurst;
+                boolean canWatch = flywheel.isPresent() && !flywheel.hasEncoderFault();   // no encoder: plain timed bursts
+                double power = 0.0;
+                if (VOLLEY) {
+                    feed = Feed.WAIT;
+                    power = aimOk ? feedPower : 0.0;
+                } else switch (feed) {
+                    case WAIT:
+                        // (not during a dip: the next ball's dip would not be counted)
+                        if ((firstBurst || burstClock.seconds() >= gapTime) && wheelOk && aimOk && !(canWatch && flywheel.isInDip())) {
+                            feed = Feed.BURST;
+                            firstBurst = false;
+                            burstClock.reset();
+                            dipsAtBurst = flywheel.getBallCount();
+                        }
+                        break;
+                    case BURST:
+                        power = feedPower;
+                        if (burstClock.seconds() >= burstTime) {
+                            burstsDone++;
+                            burstClock.reset();
+                            feed = canWatch ? Feed.WATCH : Feed.WAIT;
+                        }
+                        break;
+                    case WATCH:
+                        if (dipSeen) {
+                            emptyTries = 0;
+                            feed = Feed.WAIT;                    // burstClock keeps counting the gap from the burst's end
+                        } else if (burstClock.seconds() >= BALL_WAIT_S && wheelOk && aimOk) {
+                            if (riser.isPresent() && !riser.ballInRiser()) {
+                                emptyTries++;                    // nothing at the top: the next ball is lower, just burst again
+                                feed = Feed.WAIT;
+                            } else {
+                                emptyTries++;                    // stalled (or no sensor to tell): run-up rescue
+                                rescues++;
+                                feed = Feed.BACK;
+                                burstClock.reset();
+                            }
+                        }
+                        break;
+                    case BACK:
+                        power = -RESCUE_BACK_POWER;
+                        if (burstClock.seconds() >= RESCUE_BACK_S) {
+                            feed = Feed.PUSH;
+                            burstClock.reset();
+                        }
+                        break;
+                    case PUSH:
+                        power = 1.0;
+                        if (burstClock.seconds() >= RESCUE_PUSH_S) {
+                            feed = Feed.WATCH;
+                            burstClock.reset();
+                        }
+                        break;
+                    default:
+                        break;
                 }
-                feedWait = burstOn ? "burst" : !aimOk ? "waiting for aim" : !wheelOk ? "waiting for flywheel" : "gap";
-                transfer.setPower(burstOn ? feedPower : 0.0);
-                intake.setPower(holdOpen ? 1.0 : Math.max(manual, 0.0));   // manual shooting on: intake runs by itself; otherwise only with RT
+                burstOn = feed == Feed.BURST || feed == Feed.BACK || feed == Feed.PUSH;
+                feedWait = VOLLEY ? (aimOk ? "volley" : "waiting for aim") : feed == Feed.BURST ? "burst" : feed == Feed.BACK || feed == Feed.PUSH ? "RESCUE (stuck ball)"
+                        : !aimOk ? "waiting for aim" : !wheelOk ? "waiting for flywheel" : feed == Feed.WATCH ? "watching for the ball" : "gap";
+                transfer.setPower(power);
+                intake.setPower(holdOpen || (VOLLEY && aimOk) ? 1.0 : Math.max(manual, 0.0));   // volley: ball 4 needs the intake   // manual shooting on: intake runs by itself; otherwise only with RT
             } else {
                 intake.setPower(manual);
                 if (in > 0.05) {
@@ -1773,6 +1951,7 @@ public class Robot {
             telemetry.addData("shooter", "%s%s  flywheel %s  feed %.0f%%  hood comp +%.1f deg  shots %d  %s",
                     state, state == State.FEED ? " (" + feedWait + ")" : "", isFlywheelOn() ? "ON" : autoSpin ? "AUTO" : "off",
                     feedPower * 100.0, compDeg, shotsFired, note);
+            telemetry.addData("balls", "this shot %d  bursts %d  stuck-ball rescues %d (total)", ballsThisShot(), burstsDone, rescues);
             if (!indexer.isCalibrated()) {
                 telemetry.addLine("INDEXER NOT CALIBRATED: it stays shut, nothing can be shot. Run Servo Calibration.");
             }
