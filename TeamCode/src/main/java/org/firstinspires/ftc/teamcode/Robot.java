@@ -1387,6 +1387,58 @@ public class Robot {
      * During FEED, a PID on the DROP from the speed the wheel had when feeding began moves the hood a little
      * FLATTER, which carries a slower ball further on these steep lobs (the shot presets sit a few degrees steep
      * of the minimum-speed angle, so flattening really does add range).
+     * (2026-12-13: the robot now has the UNDERHAND shooter, "Uhand", which has NO hood. The hood code does nothing useful.)
+     *
+     * ================================================================================================================
+     * NOTES FOR THE NEXT CLAUDE SESSION / TEST PLAN (2026-12-13). Read this before changing the shooter.
+     * ================================================================================================================
+     * Robot test on 2026-12-13, with the old code (one-ball bursts, 100 % feed, intake only on while RT was held):
+     *   ball 1 went long, balls 2 and 3 went in, ball 4 spun forever at the top of R2.
+     *
+     * What CAD and the sims found (scripts in that session's scratchpad: lone/lone.py, lone/wrap.py, lone/volley.py,
+     * big/wraptab.py, big/big.py, big/big2.py):
+     *   - The ball path is clear. Riser, turret bore and chute: only the R2 Gecko and the Rhino touch the ball.
+     *   - Ball 4 stalled because it started from REST at the top of R2. A ball that is still moving when it reaches
+     *     R2 always clears it, and at 60 % feed it leaves at 1.62 m/s or more (it needs 1.2). A ball that starts
+     *     still there can spin forever at ANY feed power. So the intake must run for the whole feed (VOLLEY does).
+     *   - Ball 1 is long because every ball takes 40-60 rpm off the wheel (~1-2 %), and back-to-back balls come
+     *     ~25-40 ms apart, quicker than the motor can win the speed back. 1 % less wheel speed = ~1 % slower ball
+     *     = ~2 % shorter.
+     *   - The CELL only accepts about +-3 % exit speed at 1.2 m, +-2 % at 2 m and +-1.4 % at 3 m (78 deg launch).
+     *     So all 4 balls in = the 4 exit speeds within that window.
+     *   - Monte Carlo levers, biggest first: squeeze 5 mm > 4 > 3 (more grip = less dependence on ball friction);
+     *     slower feed (60 % is the floor, see VOLLEY_POWER); more rotor inertia or gearing the wheel up (both small).
+     *     The controller type (P / higher P / BOOST) barely matters. BOOST is kept: it is harmless and helps a little.
+     *     The team keeps the 4 mm liner for now; 5 mm is a test to do later.
+     *   - Known numbers: POLLEN = Gopher ResisDent polyethylene, 7.1 cm, 0.055 lb = 24.9 g (retailer listings; the
+     *     manual gives no weight). Rotor from goBILDA's listings: 4 x steel 60 mm flywheel (115 g, 551 g cm2 each)
+     *     + 3614 Rhino (85 g, plastic hub, 30A rubber tread) + hubs = ~3.0 kg cm2 (the CAD had everything as
+     *     steel, 7.1). At 3500 rpm one 25 g ball should cost ~85-90 rpm. Spin-up 0 -> 3500 rpm ~1.4 s.
+     *   - Still guessed: the ball stiffness (3-10 N/mm) and how much the soft 30A Rhino tread gives (the sims treat
+     *     the wheel as rigid). The team decided NOT to measure these on a scale; the robot logs are used instead.
+     *   - Sim with the real rotor (25 g, 4 mm, BOOST, % of volleys with all 4 in), 1.2 / 1.6 / 2.0 m:
+     *       4 flywheels:  60 % feed 100 / 63 / 28   70 % 100 / 56 / 11   100 % 97 / 21 / 2
+     *       6 flywheels:  60 % feed 100 / 68 / 45   (spin-up ~1.9 s)
+     *       8 flywheels:  60 % feed 100 / 71 / 53   (spin-up ~2.4 s)
+     *
+     * TESTS, in this order, and WHY:
+     *   1. "Shooter Setup", Y = feed-forward auto-tune, NO balls. Everything (P, I, BOOST) sits on top of the
+     *      feed-forward. Then hold RB at 3500 and 4500 rpm: actual within ~50 of the target, no hunting.
+     *      Also time the spin-up from 0 to READY at 3500 with a stopwatch: sim ~1.4 s with the 3.0 kg cm2 rotor.
+     *      Much longer = more friction / a weaker motor than the sim has.
+     *   2. "Shot Test", ONE ball loaded, MID distance. Why: this is the lone-ball / from-rest case. It must leave
+     *      the robot and must NOT sit spinning at the top of R2 with the paddle open. Then read the "volley" log
+     *      line (below): the start-to-lowest drop is ONE ball's rpm cost (sim: ~85-90 rpm at 3500 rpm). Much less = the soft
+     *      Rhino tread / ball is slipping (less grip than the sim): then the 5 mm liner is worth testing.
+     *   3. "Shot Test", 4 balls, CLOSE / MID / FAR, 3 volleys each. Why: the "volley" log gives the real per-ball
+     *      sag and how fast BOOST wins it back; landing spots: ball 1 vs ball 4. Tune the rpm so the MIDDLE balls
+     *      land centred (tune with volleys, never with single balls).
+     *   4. Same as 3 with Y stepped to 70 % and 100 % feed. Why: the sim says 60 % beats 70 % beats 100 %. If the
+     *      robot shows no difference, sag is not the main error: look at ball-to-ball variation or the aim instead.
+     *   5. Later: the 5 mm liner, same tests 2 and 3, compared with 4 mm.
+     * Send the hub's robot log lines "Shooter volley" and "Flywheel ball" to Claude with the scale numbers; the
+     * sims get re-run with the measured values.
+     * ================================================================================================================
      */
     public static class Shooter {
 
@@ -1485,6 +1537,10 @@ public class Robot {
         private boolean offAfterShot = false;
         private double shotRpm = 0.0, shotHood = 0.0;   // locked at the start of a shot
         private double feedStartRpm = 0.0;
+        /** Volley trace for the tests above: rpm every loop during FEED, logged as one line when the feed ends. */
+        private final StringBuilder volleyTrace = new StringBuilder();
+        private double volleyLowRpm = 0.0, volleyLowS = 0.0;
+        private String lastVolley = "";
         private double compDeg = 0.0;
         private final ElapsedTime lostTimer = new ElapsedTime();
         private final ElapsedTime steadyTimer = new ElapsedTime();
@@ -1799,6 +1855,9 @@ public class Robot {
                         dipsAtBurst = feedBallStart;
                         emptyTries = 0;
                         feedStartRpm = flywheel.getRpm();
+                        volleyTrace.setLength(0);
+                        volleyLowRpm = feedStartRpm;
+                        volleyLowS = 0.0;
                         comp.reset();
                     }
                     break;
@@ -1810,7 +1869,19 @@ public class Robot {
                     boolean allShot = flywheelCounts ? ballsThisShot() >= BURSTS_PER_SHOT : burstsDone >= BURSTS_PER_SHOT;
                     boolean empty = emptyTries >= MAX_EMPTY_TRIES && !riser.ballInRiser();
                     boolean volleyDone = VOLLEY && timer.seconds() > FEED_TIME;   // back-to-back dips are too small to count
+                    if (flywheel.isPresent() && volleyTrace.length() < 4000) {
+                        double r = flywheel.getRpm();
+                        volleyTrace.append(String.format(java.util.Locale.US, " %d:%.0f", Math.round(timer.seconds() * 1000.0), r));
+                        if (r < volleyLowRpm) {
+                            volleyLowRpm = r;
+                            volleyLowS = timer.seconds();
+                        }
+                    }
                     if (!(continuous && gated) && !holdOpen && !pushing && (volleyDone || (!VOLLEY && (allShot || empty)) || timer.seconds() > 8.0)) {   // on / off and auto: until switched off / aim lost
+                        lastVolley = String.format(java.util.Locale.US, "target %.0f  start %.0f  lowest %.0f (-%.0f) at %.0f ms  end %.0f rpm  feed %.0f%%",
+                                flywheel.getTargetRpm(), feedStartRpm, volleyLowRpm, feedStartRpm - volleyLowRpm, volleyLowS * 1000.0,
+                                flywheel.getRpm(), feedPower * 100.0);
+                        RobotLog.ii("Shooter volley", "%s  trace ms:rpm%s", lastVolley, volleyTrace);
                         state = State.CLEAR;
                         timer.reset();
                         shotsFired++;
@@ -1954,6 +2025,9 @@ public class Robot {
                     state, state == State.FEED ? " (" + feedWait + ")" : "", isFlywheelOn() ? "ON" : autoSpin ? "AUTO" : "off",
                     feedPower * 100.0, compDeg, shotsFired, note);
             telemetry.addData("balls", "this shot %d  bursts %d  stuck-ball rescues %d (total)", ballsThisShot(), burstsDone, rescues);
+            if (!lastVolley.isEmpty()) {
+                telemetry.addData("last volley", lastVolley);   // write these down for the tests in the notes above Shooter
+            }
             if (!indexer.isCalibrated()) {
                 telemetry.addLine("INDEXER NOT CALIBRATED: it stays shut, nothing can be shot. Run Servo Calibration.");
             }

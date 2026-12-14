@@ -18,7 +18,8 @@ import java.util.Locale;
  *
  *   1 CLOSE ....... robot facing the HIVE, turret axis 0.60 m from the point on the tiles under the CELL opening
  *   2 MID ......... the same, 1.00 m
- *   3 FAR ......... the same, 1.35 m
+ *   3 FAR ......... 1.35 m, but NOT straight on: the robot hits the wall there (the CELL spot is ~45 cm in front of
+ *                   the HIVE centre, the wall 183 cm). Park ~40 deg off to the side, still 1.35 m from the spot.
  *   4 SIDE LEFT ... MID distance, robot turned so the HIVE is 45 deg to its LEFT: turret goes to +45
  *   5 SIDE RIGHT .. MID distance, HIVE 45 deg to its RIGHT: turret goes to -45
  *   (the side tests use the MID shot, so they check the turret aim and that nothing changes side to side)
