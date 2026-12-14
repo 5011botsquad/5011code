@@ -1433,11 +1433,13 @@ public class Robot {
         /**
          * Volley (2026-12-13, Uhand): all 4 balls in one go. The transfer runs at the feed power (Y steps it; starts at
          * VOLLEY_POWER) for FEED_TIME with the intake on - ball 4 waits under the intake roller and needs it - and the
-         * flywheel boosts. 70 % spaces the balls ~36 ms apart instead of ~25 ms, so the wheel wins most of each ball's dip
-         * back before the next one. false = the old one-ball bursts.
+         * flywheel boosts. Slower feed = balls further apart = less flywheel sag between them (volley Monte Carlo
+         * 2026-12-13). 60 % is the floor: the R2 sim (25 g POLLEN) has a moving last ball leave R2 at >= 1.62 m/s
+         * (needs 1.2 + 30 %) in every case; at 50 % it fails. A ball starting from REST at the top of R2 can stall at
+         * any power, so the intake must keep running during the feed. false = the old one-ball bursts.
          */
         public static final boolean VOLLEY = true;
-        public static final double VOLLEY_POWER = 0.70;
+        public static final double VOLLEY_POWER = 0.60;
         /** Auto shoot: not ready for this long (tags gone) before the indexer closes; shorter gaps only pause the transfer. */
         public static final double AUTO_CLOSE_S = 2.0;
         /** After feeding (or a cancel), the transfer backs off this long before the paddle closes. */
@@ -1495,7 +1497,7 @@ public class Robot {
         private int shotsFired = 0;
         private final SavedNumbers savedFeed = new SavedNumbers("feed_speed.txt");
         // 2026-12-04: back to 100% by default (new setting name, so the old 30% is not picked up): feed-at-speed spaces the shots now
-        private double feedPower = Range.clip(savedFeed.get("power_v3", VOLLEY ? VOLLEY_POWER : 1.0), 0.2, 1.0);
+        private double feedPower = Range.clip(savedFeed.get("power_v4", VOLLEY ? VOLLEY_POWER : 1.0), VOLLEY ? VOLLEY_POWER : 0.2, 1.0);
         // new setting names, so older saved values are not picked up
         private double burstTime = Range.clip(savedFeed.get("burst_v3", BURST_DEFAULT_S), BURST_MIN_S, BURST_MAX_S);
         private double gapTime = Range.clip(savedFeed.get("gap_v2", GAP_DEFAULT_S), GAP_MIN_S, GAP_MAX_S);
@@ -1594,8 +1596,8 @@ public class Robot {
         /** Feed speed 5% slower: 100 -> 95 -> ... -> 20, then back to 100 %. Saved on the hub. */
         public void cycleFeedPower() {
             double next = Math.round((feedPower - FEED_STEP) * 20.0) / 20.0;
-            feedPower = next < FEED_MIN - 1e-9 ? 1.0 : next;
-            savedFeed.put("power_v3", feedPower);
+            feedPower = next < (VOLLEY ? VOLLEY_POWER : FEED_MIN) - 1e-9 ? 1.0 : next;   // volley: never under 60 % (last ball stalls)
+            savedFeed.put("power_v4", feedPower);
             savedFeed.save();
         }
 
