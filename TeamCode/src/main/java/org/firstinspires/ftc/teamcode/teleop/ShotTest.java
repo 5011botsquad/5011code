@@ -35,6 +35,8 @@ import java.util.Locale;
  *   D-pad right / left .... this shot's hood +/- 0.5 deg (right = flatter = longer, left = steeper)
  *   Back + d-pad l / r .... fine-aim the turret 1 deg
  *   Y ..................... log the last shot as IN       A ... log it as a MISS
+ *   Back + X .............. feed mode: VOLLEY (all 4 at once) <-> PACED (one ball, wait for the wheel, next)
+ *   Back + Y .............. volley feed power 5% slower (60% wraps to 100%)
  *   Back + left bumper .... SAVE the shots (they are what the TeleOp uses)
  *
  * Every logged shot also goes in a file on the Control Hub: FIRST/settings/shot_test_log.txt.
@@ -89,7 +91,15 @@ public class ShotTest extends OpMode {
         boolean shootPressed = gamepad1.rightBumperWasPressed();
         boolean up = gamepad1.dpadUpWasPressed(), down = gamepad1.dpadDownWasPressed();
         boolean left = gamepad1.dpadLeftWasPressed(), right = gamepad1.dpadRightWasPressed();
+        if (back && nextTest) {
+            robot.shooter.toggleVolley();
+            nextTest = false;
+        }
         boolean logIn = gamepad1.yWasPressed(), logMiss = gamepad1.aWasPressed();
+        if (back && logIn) {
+            robot.shooter.cycleFeedPower();
+            logIn = false;
+        }
         if (gamepad1.leftStickButtonWasPressed()) {
             slow = !slow;
         }
@@ -133,6 +143,7 @@ public class ShotTest extends OpMode {
 
         // ---- driver station ----
         telemetry.addData("TEST", "%d of %d: %s   (X = next)", test + 1, TESTS.length, TESTS[test]);
+        telemetry.addData("FEED MODE", "%s   (Back+X mode, Back+Y power)", robot.shooter.feedModeText());
         telemetry.addLine(placement());
         shots.addTelemetry(telemetry);
         telemetry.addData("turret aim", "%.0f deg  (trim %+.0f)", TEST_TURRET[test] + turretTrim, turretTrim);
@@ -168,8 +179,8 @@ public class ShotTest extends OpMode {
     }
 
     private void log(String result) {
-        String line = String.format(Locale.US, "%s %s rpm %.0f hood %.1f turret %.1f actual_rpm_now %.0f%n",
-                TESTS[test], result, shots.rpm(), shots.hood(), robot.turret.getAngleDeg(), robot.flywheel.getRpm());
+        String line = String.format(Locale.US, "%s %s %s rpm %.0f hood %.1f turret %.1f actual_rpm_now %.0f%n",
+                TESTS[test], robot.shooter.feedModeText(), result, shots.rpm(), shots.hood(), robot.turret.getAngleDeg(), robot.flywheel.getRpm());
         try (FileWriter w = new FileWriter(AppUtil.getInstance().getSettingsFile("shot_test_log.txt"), true)) {
             w.write(line);
             note = "logged " + result;

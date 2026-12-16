@@ -1421,6 +1421,13 @@ public class Robot {
      *       6 flywheels:  60 % feed 100 / 68 / 45   (spin-up ~1.9 s)
      *       8 flywheels:  60 % feed 100 / 71 / 53   (spin-up ~2.4 s)
      *
+     * !! REAL DATA 2026-12-15 (hub log, BIOBUZZ TeleOp BLUE, target 3000 rpm, volley + BOOST): the sims above are WRONG
+     *   about sag. The wheel dropped 300-343 rpm (3 dips) and 557-600 rpm (2 dips, maybe several balls together), not
+     *   85-90 per ball, and took 147-200 ms (300s) / 333-518 ms (big ones) to recover. That is ~10 % per dip, while the
+     *   CELL window is ~+-3 % at 1.2 m, so back-to-back balls probably can NOT all go in. Do not trust the percentages
+     *   or the 1.45 m "green zone" until the sim is fitted to this. Paced (one ball, wait for the wheel) may well win.
+     *   Also: the first "ball: dropped ~514-557" at every spin-up is NOT a ball (the wheel passing 80 % of target).
+     *
      * TESTS, in this order, and WHY:
      *   1. "Shooter Setup", Y = feed-forward auto-tune, NO balls. Everything (P, I, BOOST) sits on top of the
      *      feed-forward. Then hold RB at 3500 and 4500 rpm: actual within ~50 of the target, no hunting.
@@ -1433,8 +1440,8 @@ public class Robot {
      *   3. "Shot Test", 4 balls, CLOSE / MID / FAR, 3 volleys each. Why: the "volley" log gives the real per-ball
      *      sag and how fast BOOST wins it back; landing spots: ball 1 vs ball 4. Tune the rpm so the MIDDLE balls
      *      land centred (tune with volleys, never with single balls).
-     *   4. Same as 3 with Y stepped to 70 % and 100 % feed. Why: the sim says 60 % beats 70 % beats 100 %. If the
-     *      robot shows no difference, sag is not the main error: look at ball-to-ball variation or the aim instead.
+     *   4. Same as 3 in PACED mode (Back + X in Shot Test), then volley at 80 % and 100 % feed (Back + Y steps it).
+     *      Why: this decides volley or paced from real shots.
      *   5. Later: the 5 mm liner, same tests 2 and 3, compared with 4 mm.
      * Send the hub's robot log lines "Shooter volley" and "Flywheel ball" to Claude with the scale numbers; the
      * sims get re-run with the measured values.
@@ -1483,7 +1490,7 @@ public class Robot {
         public static final double BALL_WAIT_S = 0.25, RESCUE_BACK_S = 0.08, RESCUE_BACK_POWER = 0.6, RESCUE_PUSH_S = 0.15;
         public static final int MAX_EMPTY_TRIES = 2;
         /**
-         * Volley (2026-12-13, Uhand): all 4 balls in one go. The transfer runs at the feed power (Y steps it; starts at
+         * Volley (2026-12-13, Uhand): all 4 balls in one go. The transfer runs at the feed power (Back + Y in Shot Test steps it; starts at
          * VOLLEY_POWER) for FEED_TIME with the intake on - ball 4 waits under the intake roller and needs it - and the
          * flywheel boosts. Slower feed = balls further apart = less flywheel sag between them (volley Monte Carlo
          * 2026-12-13). 60 % is the floor: the R2 sim (25 g POLLEN) has a moving last ball leave R2 at >= 1.62 m/s
@@ -1548,6 +1555,7 @@ public class Robot {
         private boolean gated = false, aimReady = false, autoSpin = false, autoFire = false;
         private boolean loaded = true;          // starts true: the pre-loaded balls
         private boolean continuous = false;
+        private boolean volley = VOLLEY;       // Shot Test switches it (Back + X); every other OpMode uses VOLLEY
         private boolean holdOpen = false;      // manual: keep feeding until shooting is switched off
         private double intakeTime = 0.0;
         private int shotsFired = 0;
@@ -1605,10 +1613,13 @@ public class Robot {
             return holdOpen && isShooting();
         }
 
-        public void cancel() {
+        public void cancel() {   // (RB off in the TeleOp ends up here too)
             shootRequested = false;
             holdOpen = false;
             if (state == State.OPEN || state == State.FEED) {
+                if (state == State.FEED) {
+                    logFeed("cancelled");
+                }
                 state = State.CLEAR;
                 timer.reset();
                 note = "shot cancelled";
@@ -1647,6 +1658,25 @@ public class Robot {
         /** Hold: TRANSFER backwards only (balls back down toward the intake), the intake does NOT spit; stops a shot. */
         public void setTransferOut(boolean on) {
             transferOut = on;
+        }
+
+        /** Volley (all 4 in one go) <-> paced (one ball, wait for the wheel, next ball). Until the OpMode ends. */
+        public void toggleVolley() {
+            if (state == State.IDLE) {
+                volley = !volley;
+            }
+        }
+
+        public String feedModeText() {
+            return volley ? String.format(java.util.Locale.US, "VOLLEY at %.0f%%", feedPower * 100.0) : "PACED (one ball at a time)";
+        }
+
+        /** One log line per feed: rpm at the start, lowest, end, and the rpm every loop (ms:rpm). */
+        private void logFeed(String how) {
+            lastVolley = String.format(java.util.Locale.US, "%s  target %.0f  start %.0f  lowest %.0f (-%.0f) at %.0f ms  end %.0f rpm  balls %d",
+                    feedModeText(), flywheel.getTargetRpm(), feedStartRpm, volleyLowRpm, feedStartRpm - volleyLowRpm,
+                    volleyLowS * 1000.0, flywheel.getRpm(), ballsThisShot());
+            RobotLog.ii("Shooter volley", "%s  %s  trace ms:rpm%s", how, lastVolley, volleyTrace);
         }
 
         /** Feed speed 5% slower: 100 -> 95 -> ... -> 20, then back to 100 %. Saved on the hub. */
@@ -1868,7 +1898,7 @@ public class Robot {
                     boolean flywheelCounts = flywheel.isPresent() && !flywheel.hasEncoderFault();
                     boolean allShot = flywheelCounts ? ballsThisShot() >= BURSTS_PER_SHOT : burstsDone >= BURSTS_PER_SHOT;
                     boolean empty = emptyTries >= MAX_EMPTY_TRIES && !riser.ballInRiser();
-                    boolean volleyDone = VOLLEY && timer.seconds() > FEED_TIME;   // back-to-back dips are too small to count
+                    boolean volleyDone = volley && timer.seconds() > FEED_TIME;   // back-to-back dips are too small to count
                     if (flywheel.isPresent() && volleyTrace.length() < 4000) {
                         double r = flywheel.getRpm();
                         volleyTrace.append(String.format(java.util.Locale.US, " %d:%.0f", Math.round(timer.seconds() * 1000.0), r));
@@ -1877,11 +1907,8 @@ public class Robot {
                             volleyLowS = timer.seconds();
                         }
                     }
-                    if (!(continuous && gated) && !holdOpen && !pushing && (volleyDone || (!VOLLEY && (allShot || empty)) || timer.seconds() > 8.0)) {   // on / off and auto: until switched off / aim lost
-                        lastVolley = String.format(java.util.Locale.US, "target %.0f  start %.0f  lowest %.0f (-%.0f) at %.0f ms  end %.0f rpm  feed %.0f%%",
-                                flywheel.getTargetRpm(), feedStartRpm, volleyLowRpm, feedStartRpm - volleyLowRpm, volleyLowS * 1000.0,
-                                flywheel.getRpm(), feedPower * 100.0);
-                        RobotLog.ii("Shooter volley", "%s  trace ms:rpm%s", lastVolley, volleyTrace);
+                    if (!(continuous && gated) && !holdOpen && !pushing && (volleyDone || (!volley && (allShot || empty)) || timer.seconds() > 8.0)) {   // on / off and auto: until switched off / aim lost
+                        logFeed("done");
                         state = State.CLEAR;
                         timer.reset();
                         shotsFired++;
@@ -1943,7 +1970,7 @@ public class Robot {
                 boolean dipSeen = flywheel.getBallCount() > dipsAtBurst;
                 boolean canWatch = flywheel.isPresent() && !flywheel.hasEncoderFault();   // no encoder: plain timed bursts
                 double power = 0.0;
-                if (VOLLEY) {
+                if (volley) {
                     feed = Feed.WAIT;
                     power = aimOk ? feedPower : 0.0;
                 } else switch (feed) {
@@ -1957,7 +1984,7 @@ public class Robot {
                         }
                         break;
                     case BURST:
-                        power = feedPower;
+                        power = 1.0;                             // the 0.05 s burst was tuned at full power
                         if (burstClock.seconds() >= burstTime) {
                             burstsDone++;
                             burstClock.reset();
@@ -1998,10 +2025,10 @@ public class Robot {
                         break;
                 }
                 burstOn = feed == Feed.BURST || feed == Feed.BACK || feed == Feed.PUSH;
-                feedWait = VOLLEY ? (aimOk ? "volley" : "waiting for aim") : feed == Feed.BURST ? "burst" : feed == Feed.BACK || feed == Feed.PUSH ? "RESCUE (stuck ball)"
+                feedWait = volley ? (aimOk ? "volley" : "waiting for aim") : feed == Feed.BURST ? "burst" : feed == Feed.BACK || feed == Feed.PUSH ? "RESCUE (stuck ball)"
                         : !aimOk ? "waiting for aim" : !wheelOk ? "waiting for flywheel" : feed == Feed.WATCH ? "watching for the ball" : "gap";
                 transfer.setPower(power);
-                intake.setPower(holdOpen || (VOLLEY && aimOk) ? 1.0 : Math.max(manual, 0.0));   // volley: ball 4 needs the intake   // manual shooting on: intake runs by itself; otherwise only with RT
+                intake.setPower(aimOk || holdOpen ? 1.0 : Math.max(manual, 0.0));   // always on while feeding: ball 4 needs the intake   // manual shooting on: intake runs by itself; otherwise only with RT
             } else {
                 intake.setPower(manual);
                 if (in > 0.05) {
