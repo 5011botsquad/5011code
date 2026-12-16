@@ -1077,7 +1077,7 @@ public class Robot {
          * +1 or -1: the encoder counts against the motor on this robot (2026-11-29: right way round it read -1029 rpm),
          * so the speed reading is flipped here. If the motor is ever rewired and actual goes negative again, set this back to +1.
          */
-        public static final double ENCODER_SIGN = -1.0;
+        public static final double ENCODER_SIGN = 1.0;   // 2026-12-15: +1 reads positive on the robot now (-1 read -3171 rpm = encoder fault, no speed control)
 
         /** Encoder counts per wheel revolution: 28 at the 6000 rpm motor's shaft, belt 1:1. */
         public static final double TICKS_PER_REV = 28.0;
@@ -1399,15 +1399,15 @@ public class Robot {
      * big/wraptab.py, big/big.py, big/big2.py):
      *   - The ball path is clear. Riser, turret bore and chute: only the R2 Gecko and the Rhino touch the ball.
      *   - Ball 4 stalled because it started from REST at the top of R2. A ball that is still moving when it reaches
-     *     R2 always clears it, and at 60 % feed it leaves at 1.62 m/s or more (it needs 1.2). A ball that starts
-     *     still there can spin forever at ANY feed power. So the intake must run for the whole feed (VOLLEY does).
+     *     R2 should clear it. (The sim also said 60 % feed is enough: the robot proved that WRONG on 2026-12-15, see
+     *     VOLLEY_POWER.) A ball that starts still there can spin forever, so the feed now backs off and pushes again.
      *   - Ball 1 is long because every ball takes 40-60 rpm off the wheel (~1-2 %), and back-to-back balls come
      *     ~25-40 ms apart, quicker than the motor can win the speed back. 1 % less wheel speed = ~1 % slower ball
      *     = ~2 % shorter.
      *   - The CELL only accepts about +-3 % exit speed at 1.2 m, +-2 % at 2 m and +-1.4 % at 3 m (78 deg launch).
      *     So all 4 balls in = the 4 exit speeds within that window.
      *   - Monte Carlo levers, biggest first: squeeze 5 mm > 4 > 3 (more grip = less dependence on ball friction);
-     *     slower feed (60 % is the floor, see VOLLEY_POWER); more rotor inertia or gearing the wheel up (both small).
+     *     slower feed (but 60 % strands a lone ball on the robot, see VOLLEY_POWER); more rotor inertia or gearing the wheel up (both small).
      *     The controller type (P / higher P / BOOST) barely matters. BOOST is kept: it is harmless and helps a little.
      *     The team keeps the 4 mm liner for now; 5 mm is a test to do later.
      *   - Known numbers: POLLEN = Gopher ResisDent polyethylene, 7.1 cm, 0.055 lb = 24.9 g (retailer listings; the
@@ -1440,7 +1440,7 @@ public class Robot {
      *   3. "Shot Test", 4 balls, CLOSE / MID / FAR, 3 volleys each. Why: the "volley" log gives the real per-ball
      *      sag and how fast BOOST wins it back; landing spots: ball 1 vs ball 4. Tune the rpm so the MIDDLE balls
      *      land centred (tune with volleys, never with single balls).
-     *   4. Same as 3 in PACED mode (Back + X in Shot Test), then volley at 80 % and 100 % feed (Back + Y steps it).
+     *   4. Same as 3 in PACED mode (Back + X in Shot Test), and volley at 80 % feed (Back + Y steps it; it starts at 100 %).
      *      Why: this decides volley or paced from real shots.
      *   5. Later: the 5 mm liner, same tests 2 and 3, compared with 4 mm.
      * Send the hub's robot log lines "Shooter volley" and "Flywheel ball" to Claude with the scale numbers; the
@@ -1456,7 +1456,7 @@ public class Robot {
         /** Paddle swing time (43 deg on the 300 deg torque servo) before the transfer feeds. */
         public static final double OPEN_TIME = 0.20;
         /** Transfer feeds this long with the indexer open: long enough for all 4 balls. */
-        public static final double FEED_TIME = 1.20;
+        public static final double FEED_TIME = 1.50;   // volley: 0.7 push + 0.2 back + 0.6 push
         /** Transfer speed while feeding a shot, picked with cycleFeedPower() (slower = the balls are spaced further apart). */
         public static final double FEED_STEP = 0.05, FEED_MIN = 0.20;   // Y: 5% slower per press, 20% wraps back to 100%
         /**
@@ -1492,13 +1492,16 @@ public class Robot {
         /**
          * Volley (2026-12-13, Uhand): all 4 balls in one go. The transfer runs at the feed power (Back + Y in Shot Test steps it; starts at
          * VOLLEY_POWER) for FEED_TIME with the intake on - ball 4 waits under the intake roller and needs it - and the
-         * flywheel boosts. Slower feed = balls further apart = less flywheel sag between them (volley Monte Carlo
-         * 2026-12-13). 60 % is the floor: the R2 sim (25 g POLLEN) has a moving last ball leave R2 at >= 1.62 m/s
-         * (needs 1.2 + 30 %) in every case; at 50 % it fails. A ball starting from REST at the top of R2 can stall at
-         * any power, so the intake must keep running during the feed. false = the old one-ball bursts.
+         * flywheel boosts. false = the old one-ball bursts.
+         * ROBOT, 2026-12-15 (driver): at 60 % a LONE ball only hops and then spins forever at the top of R2. It shot when
+         * the intake was pressed, most likely just after the feed had ended: the transfer had backed off (CLEAR, 0.2 s)
+         * and then ran at 100 %. So the R2 sim's "60 % is enough" was WRONG. Now: 100 %, and after VOLLEY_PUSH_S the same
+         * back-off (VOLLEY_BACK_S at PUSH_DOWN_POWER) gives a stalled ball a run-up, then full push again; this repeats
+         * for as long as the feed lasts.
          */
         public static final boolean VOLLEY = true;
-        public static final double VOLLEY_POWER = 0.60;
+        public static final double VOLLEY_POWER = 1.00, VOLLEY_MIN_POWER = 0.60;   // MIN: lowest step for tests
+        public static final double VOLLEY_PUSH_S = 0.70, VOLLEY_BACK_S = 0.20;
         /** Auto shoot: not ready for this long (tags gone) before the indexer closes; shorter gaps only pause the transfer. */
         public static final double AUTO_CLOSE_S = 2.0;
         /** After feeding (or a cancel), the transfer backs off this long before the paddle closes. */
@@ -1561,7 +1564,7 @@ public class Robot {
         private int shotsFired = 0;
         private final SavedNumbers savedFeed = new SavedNumbers("feed_speed.txt");
         // 2026-12-04: back to 100% by default (new setting name, so the old 30% is not picked up): feed-at-speed spaces the shots now
-        private double feedPower = Range.clip(savedFeed.get("power_v4", VOLLEY ? VOLLEY_POWER : 1.0), VOLLEY ? VOLLEY_POWER : 0.2, 1.0);
+        private double feedPower = Range.clip(savedFeed.get("power_v5", VOLLEY_POWER), VOLLEY ? VOLLEY_MIN_POWER : 0.2, 1.0);
         // new setting names, so older saved values are not picked up
         private double burstTime = Range.clip(savedFeed.get("burst_v3", BURST_DEFAULT_S), BURST_MIN_S, BURST_MAX_S);
         private double gapTime = Range.clip(savedFeed.get("gap_v2", GAP_DEFAULT_S), GAP_MIN_S, GAP_MAX_S);
@@ -1682,8 +1685,8 @@ public class Robot {
         /** Feed speed 5% slower: 100 -> 95 -> ... -> 20, then back to 100 %. Saved on the hub. */
         public void cycleFeedPower() {
             double next = Math.round((feedPower - FEED_STEP) * 20.0) / 20.0;
-            feedPower = next < (VOLLEY ? VOLLEY_POWER : FEED_MIN) - 1e-9 ? 1.0 : next;   // volley: never under 60 % (last ball stalls)
-            savedFeed.put("power_v4", feedPower);
+            feedPower = next < (VOLLEY ? VOLLEY_MIN_POWER : FEED_MIN) - 1e-9 ? 1.0 : next;
+            savedFeed.put("power_v5", feedPower);
             savedFeed.save();
         }
 
@@ -1972,7 +1975,8 @@ public class Robot {
                 double power = 0.0;
                 if (volley) {
                     feed = Feed.WAIT;
-                    power = aimOk ? feedPower : 0.0;
+                    boolean backOff = timer.seconds() % (VOLLEY_PUSH_S + VOLLEY_BACK_S) >= VOLLEY_PUSH_S;   // run-up for a stalled ball
+                    power = !aimOk ? 0.0 : backOff ? -PUSH_DOWN_POWER : feedPower;
                 } else switch (feed) {
                     case WAIT:
                         // (not during a dip: the next ball's dip would not be counted)
